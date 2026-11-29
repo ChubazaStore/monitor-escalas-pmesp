@@ -20,6 +20,11 @@ jobs:
     steps:
       - name: Baixar código do repositório
         uses: actions/checkout@v7
+        with:
+          # CORREÇÃO 28/11/2026: sem isto o checkout usa o commit do MOMENTO em que
+          # o run foi disparado. Um run que ficou na fila esperando o outro terminar
+          # lia um seen.json velho e reavisava tudo (duplicado no Telegram).
+          ref: ${{ github.ref_name }}
 
       # CORREÇÃO 07/10/2026: em vez de fixar um único espelho (que quando cai
       # trava o apt por ~15min), testa qual responde e limita o tempo de espera.
@@ -154,8 +159,34 @@ jobs:
           fi
           sleep 2
 
-      - name: Enviar notificações no Telegram
+      # CORREÇÃO 28/11/2026: o seen.json agora é GRAVADO NO GITHUB ANTES de avisar
+      # no Telegram (antes era depois). Se o run fosse cancelado ou o push falhasse,
+      # o aviso já tinha saído mas a escala não ficava marcada como vista -> o
+      # próximo run avisava de novo. Agora, se não conseguir gravar, NÃO avisa
+      # (a escala continua "nova" e sai no próximo ciclo, sem duplicar).
+      - name: Salvar lista de escalas já avisadas
+        id: salvar
         if: always()
+        run: |
+          git config user.name "monitor-escalas-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add seen.json ultimo_resumo.json || true
+          if git diff --cached --quiet; then
+            echo "Nada novo pra gravar."
+            exit 0
+          fi
+          git commit -m "Atualiza escalas já avisadas [skip ci]"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin "${{ github.ref_name }}" && git push origin "HEAD:${{ github.ref_name }}" && exit 0
+            echo "Tentativa $i de gravar falhou, aguardando..."
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 5))
+          done
+          echo "❌ Não consegui gravar no GitHub — o Telegram NÃO será avisado nesse run pra não duplicar."
+          exit 1
+
+      - name: Enviar notificações no Telegram
+        if: always() && steps.salvar.outcome != 'failure'
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
@@ -165,17 +196,8 @@ jobs:
         run: stdbuf -oL -eL node notificar.js
 
       - name: Marcar job como falho (se algo deu errado)
-        if: steps.vpn.outcome == 'failure' || steps.checagem.outcome == 'failure'
+        if: steps.vpn.outcome == 'failure' || steps.checagem.outcome == 'failure' || steps.salvar.outcome == 'failure'
         run: exit 1
-
-      - name: Salvar lista de escalas já avisadas
-        if: always()
-        run: |
-          git config user.name "monitor-escalas-bot"
-          git config user.email "actions@users.noreply.github.com"
-          git add seen.json ultimo_resumo.json || true
-          git diff --cached --quiet || git commit -m "Atualiza escalas já avisadas [skip ci]"
-          git push || true
 
       - name: Disparar checagem do DEJEM (corrente sequencial)
         if: always()
