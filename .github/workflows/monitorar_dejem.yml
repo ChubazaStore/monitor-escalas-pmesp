@@ -1,5 +1,8 @@
 name: Monitorar DEJEM PMESP
 
+# Título de cada run na lista do Actions (pra distinguir Delegada de DEJEM)
+run-name: "DEJEM #${{ github.run_number }}"
+
 # Clone do monitorar.yml da Atividade Delegada, rodando como workflow
 # totalmente separado (grupo de concorrência próprio).
 #

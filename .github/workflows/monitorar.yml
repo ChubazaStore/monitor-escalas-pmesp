@@ -1,4 +1,7 @@
-name: Monitorar Escalas PMESP
+name: Monitorar DELEGADA PMESP
+
+# Título de cada run na lista do Actions (pra distinguir Delegada de DEJEM)
+run-name: "DELEGADA #${{ github.run_number }}"
 
 on:
   # Só workflow_dispatch: o cron-job.org chama este workflow a cada 30min,
