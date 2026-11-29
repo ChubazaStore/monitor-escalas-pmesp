@@ -23,6 +23,7 @@
 
 const fs = require("fs");
 const path = require("path");
+const { abreviarAno, formatarLinhaEscala, montarMensagensDoGrupo } = require("./mensagens"); // código único das mensagens (mensagens.js)
 
 // Credenciais PRÓPRIAS do canal do DEJEM — não usa as mesmas variáveis da
 // Delegada de propósito, já que são bot/canal diferentes.
@@ -54,11 +55,21 @@ async function enviarTelegram(texto) {
     var url = "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage";
     var MAX_TENTATIVAS = 5;
     for (var tentativa = 1; tentativa <= MAX_TENTATIVAS; tentativa++) {
-        var resp = await fetch(url, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: texto, parse_mode: "HTML" })
-        });
+        // CORREÇÃO 28/11/2026: se a rede cair, o fetch lança erro e antes isso
+        // derrubava o script inteiro, deixando as demais pendências sem envio.
+        // Agora a falha é registrada e o envio segue pra próxima. Não repete:
+        // a mensagem pode ter sido entregue, e repetir duplicaria.
+        var resp;
+        try {
+            resp = await fetch(url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ chat_id: TELEGRAM_CHAT_ID, text: texto, parse_mode: "HTML" })
+            });
+        } catch (e) {
+            console.warn("⚠️ Erro de rede ao enviar Telegram (envio incerto, NÃO vou repetir pra não duplicar): " + e.message);
+            return false;
+        }
         var data = await resp.json().catch(() => ({}));
         if (data.ok) return true;
 
@@ -101,98 +112,13 @@ function agruparPorArea(novos) {
     return Array.from(porAisp.values());
 }
 
-function abreviarAno(data) {
-    // dd/mm/aaaa -> dd/mm/aa — corta 2 caracteres da 1ª linha, que é a mais
-    // apertada pra caber numa linha só em telas de canal (mais estreitas que
-    // conversa direta — confirmado pelo usuário comparando os dois).
-    return String(data).replace(/\/\d{2}(\d{2})$/, "/$1");
-}
 
-function formatarLinhaEscala(n) {
-    // Ordem confirmada pelo usuário direto no site: "Efetivo Tot." é o total de
-    // vagas disponíveis pra marcar, e "Inscritos" é quantas já foram preenchidas
-    // — antes estava invertido na mensagem.
-    //
-    // CORREÇÃO 31/07/2026 (parte 4, a pedido do usuário): voltou pro formato
-    // com os emojis 🆔 (ID) e 🕐 (horário) — as tentativas anteriores de tirar
-    // esses emojis pra economizar espaço não foram o que o usuário queria
-    // manter. A única mudança que ficou pra ajudar a caber na 1ª linha foi o
-    // ano abreviado (dd/mm/aa em vez de dd/mm/aaaa), que sozinho já corta 2
-    // caracteres sem mudar o visual dos emojis.
-    return "📅 " + abreviarAno(n.data) + " 🆔 " + n.escalaId + " 🕐 " + n.horaIni + " x " + n.horaFim + "\n" +
-        "👥 Vagas: <b>" + (n.efetivoTotal || "?") + "</b>  |  Inscritos: " + (n.inscritos || "?") + "\n" +
-        "⏳ Limite Inscrição: " + (n.dataLimite || "?");
-}
 
 // O Telegram tem um limite físico de ~4096 caracteres por mensagem. Em vez de
 // cortar num número fixo de escalas, junta o MÁXIMO que couber de verdade
 // dentro desse limite, e só abre uma mensagem nova quando realmente não cabe
 // mais nada — assim, áreas com poucas escalas saem tudo numa mensagem só, e
 // só áreas com MUITAS escalas (que não cabem de jeito nenhum) viram 2+ mensagens.
-var LIMITE_SEGURO_CARACTERES = 3800; // margem abaixo do limite real de 4096
-function montarMensagensDoGrupo(grupo) {
-    var mensagens = [];
-    // CORREÇÃO 31/07/2026 (rodapé mais profissional, a pedido do usuário):
-    // trocado o texto casual/apressado por um tom institucional, com um link
-    // clicável de verdade ("saiba mais") que abre o sistema da PMESP direto —
-    // mesmo endereço que o robô já usa pra fazer login sozinho (LOGIN_URL).
-    // Escapado como HTML porque a mensagem inteira usa parse_mode "HTML".
-    var rodape = "\n\nMonitoramento em tempo real. Garanta sua inscrição utilizando o nosso robô: " +
-        "<a href=\"http://intranet.policiamilitar.sp.gov.br/\">saiba mais</a>.";
-    var partesTotal = 1;
-    // primeiro calcula quantas mensagens vão ser precisas, pra já numerar "parte X/Y"
-    (function calcularPartes() {
-        var tamanhoAtual = 0;
-        var partes = 1;
-        grupo.itens.forEach(function (n) {
-            var linha = formatarLinhaEscala(n) + "\n\n";
-            if (tamanhoAtual + linha.length > LIMITE_SEGURO_CARACTERES) { partes++; tamanhoAtual = 0; }
-            tamanhoAtual += linha.length;
-        });
-        partesTotal = partes;
-    })();
-
-    var parteAtual = 1;
-    var linhasAtuais = [];
-    var itensNaParte = 0;
-    function fecharParte() {
-        // CORREÇÃO 31/07/2026 (cabeçalho mais "profissional", a pedido do
-        // usuário): tirado o emoji 👀. 1ª linha só com a contagem (em negrito),
-        // 2ª linha com nome + AISP (sem negrito, sem emoji) — simulado e
-        // aprovado pelo usuário antes de aplicar de vez. A área com o nome
-        // mais longo cadastrado ("Volante Cenas Abertas de Uso") fica numa
-        // zona de risco de quebrar essa 2ª linha (~41 caracteres), mas as
-        // outras 17 áreas são bem mais curtas e devem caber numa linha só.
-        // CORREÇÃO 31/07/2026 (cabeçalho, ajuste fino a pedido do usuário):
-        // 2ª linha (nome + AISP) agora também em negrito, e o indicador de
-        // parte trocou de "— parte 2/3" (travessão + barra deitada) pra
-        // "(parte 2 | 3)" (parênteses + barra em pé com espaço) — visual mais
-        // limpo, testado e aprovado pelo usuário antes de aplicar.
-        var cabecalho = "<b>" + itensNaParte + " escala(s) nova(s)</b>\n" +
-            "<b>" + grupo.nome + " (AISP " + grupo.aisp + ")" +
-            (partesTotal > 1 ? " (parte " + parteAtual + " | " + partesTotal + ")" : "") +
-            "</b>\n\n";
-        mensagens.push(cabecalho + linhasAtuais.join("\n\n") + rodape);
-        parteAtual++;
-        linhasAtuais = [];
-        itensNaParte = 0;
-    }
-
-    var tamanhoAcumulado = 0;
-    grupo.itens.forEach(function (n) {
-        var linha = formatarLinhaEscala(n);
-        if (tamanhoAcumulado + linha.length + 2 > LIMITE_SEGURO_CARACTERES && linhasAtuais.length > 0) {
-            fecharParte();
-            tamanhoAcumulado = 0;
-        }
-        linhasAtuais.push(linha);
-        itensNaParte++;
-        tamanhoAcumulado += linha.length + 2;
-    });
-    if (linhasAtuais.length > 0) fecharParte();
-
-    return mensagens;
-}
 
 (async function main() {
     var resultado;

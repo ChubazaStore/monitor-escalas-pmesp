@@ -44,6 +44,7 @@ const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
 const { execFile } = require("child_process");
+const { abreviarAno, formatarLinhaEscala, montarMensagensDoGrupo } = require("./mensagens"); // código único das mensagens (mensagens.js)
 
 // ─────────────────────────────────────────────────────────────────────────
 // ⚠️ ADICIONADO 01/09/2026, CORRIGIDO 02/09/2026 (a pedido do usuário): envio
@@ -87,7 +88,7 @@ function curlPost(url, jsonBody, timeoutMs) {
             "-H", "Content-Type: application/json",
             "-d", jsonBody
         ], { timeout: timeoutMs + 2000 }, function (erro, stdout) {
-            if (erro) { resolve({ erro: erro.message }); return; }
+            if (erro) { resolve({ erro: erro.message, codigoSaida: erro.code, morto: !!erro.killed }); return; }
             var partes = stdout.split("\n");
             var codigoHttp = parseInt(partes.pop(), 10);
             var corpo = partes.join("\n");
@@ -108,6 +109,15 @@ async function enviarTelegram(texto, chatIdDestino) {
     for (var tentativa = 1; tentativa <= MAX_TENTATIVAS; tentativa++) {
         var resultado = await curlPost(url, corpoJson, 10000);
         if (resultado.erro) {
+            // CORREÇÃO 28/11/2026 (aviso duplicado): se o curl estourou o tempo (28),
+            // foi morto ou caiu no meio da resposta, a mensagem PODE já ter sido
+            // entregue — repetir mandava a mesma escala duas vezes. Só repete quando
+            // o curl não conseguiu nem conectar (5/6/7/35 = DNS, proxy, conexão, SSL).
+            var naoChegou = [5, 6, 7, 35].indexOf(resultado.codigoSaida) !== -1;
+            if (!naoChegou) {
+                console.warn("⚠️ Envio incerto (curl código " + resultado.codigoSaida + "): a mensagem pode ter sido entregue — NÃO vou repetir pra não duplicar. Confira o canal.");
+                return true;
+            }
             console.warn("⚠️ Erro de rede (curl) tentando enviar Telegram em tempo real (tentativa " + tentativa + "/" + MAX_TENTATIVAS + "): " + resultado.erro);
             await dormir(2000);
             continue;
@@ -121,6 +131,11 @@ async function enviarTelegram(texto, chatIdDestino) {
             await dormir(esperaMs);
             continue;
         }
+        // HTTP 5xx do Telegram também é incerto (pode ter entregado) — não repete.
+        if (resultado.codigoHttp >= 500) {
+            console.warn("⚠️ Telegram respondeu HTTP " + resultado.codigoHttp + " — envio incerto, NÃO vou repetir pra não duplicar.");
+            return true;
+        }
         console.error("❌ Falha ao enviar Telegram em tempo real (via curl):", JSON.stringify(data || resultado));
         return false;
     }
@@ -128,89 +143,38 @@ async function enviarTelegram(texto, chatIdDestino) {
     return false;
 }
 
-function abreviarAno(data) {
-    return String(data).replace(/\/\d{2}(\d{2})$/, "/$1");
-}
 
-function formatarLinhaEscala(n) {
-    return "📅 " + abreviarAno(n.data) + " 🆔 " + n.escalaId + " 🕐 " + n.horaIni + " x " + n.horaFim + "\n" +
-        "👥 Vagas: <b>" + (n.efetivoTotal || "?") + "</b>  |  Inscritos: " + (n.inscritos || "?") + "\n" +
-        "⏳ Limite Inscrição: " + (n.dataLimite || "?");
-}
 
-var LIMITE_SEGURO_CARACTERES = 3800;
-function montarMensagensDoGrupo(grupo) {
-    var mensagens = [];
-    var rodape = "\n\nMonitoramento em tempo real. Garanta sua inscrição utilizando o nosso robô: " +
-        "<a href=\"http://intranet.policiamilitar.sp.gov.br/\">saiba mais</a>.";
-    var partesTotal = 1;
-    (function calcularPartes() {
-        var tamanhoAtual = 0;
-        var partes = 1;
-        grupo.itens.forEach(function (n) {
-            var linha = formatarLinhaEscala(n) + "\n\n";
-            if (tamanhoAtual + linha.length > LIMITE_SEGURO_CARACTERES) { partes++; tamanhoAtual = 0; }
-            tamanhoAtual += linha.length;
-        });
-        partesTotal = partes;
-    })();
-
-    var parteAtual = 1;
-    var linhasAtuais = [];
-    var itensNaParte = 0;
-    function fecharParte() {
-        var cabecalho = "<b>" + itensNaParte + " escala(s) nova(s)</b>\n" +
-            "<b>" + grupo.nome + " (AISP " + grupo.aisp + ")" +
-            (partesTotal > 1 ? " (parte " + parteAtual + " | " + partesTotal + ")" : "") +
-            "</b>\n\n";
-        mensagens.push(cabecalho + linhasAtuais.join("\n\n") + rodape);
-        parteAtual++;
-        linhasAtuais = [];
-        itensNaParte = 0;
-    }
-
-    var tamanhoAcumulado = 0;
-    grupo.itens.forEach(function (n) {
-        var linha = formatarLinhaEscala(n);
-        if (tamanhoAcumulado + linha.length + 2 > LIMITE_SEGURO_CARACTERES && linhasAtuais.length > 0) {
-            fecharParte();
-            tamanhoAcumulado = 0;
-        }
-        linhasAtuais.push(linha);
-        itensNaParte++;
-        tamanhoAcumulado += linha.length + 2;
-    });
-    if (linhasAtuais.length > 0) fecharParte();
-
-    return mensagens;
-}
 
 // Envia AGORA as escalas novas de UMA área específica (assim que ela termina
 // de ser lida), em vez de esperar o resto da checagem. Retorna true se
 // mandou tudo com sucesso (ou não tinha nada pra mandar).
 var primeiraMensagemEnviada = false;
 async function enviarEscalasDaAreaAgora(aisp, nome, modulo, itensDaArea) {
-    if (!itensDaArea || itensDaArea.length === 0) return true;
+    // CORREÇÃO 28/11/2026: devolve SÓ as escalas das mensagens que falharam de
+    // verdade (antes devolvia true/false pra área inteira, e uma falha na 2ª
+    // mensagem fazia o notificar.js reenviar a área toda, duplicando a 1ª).
+    if (!itensDaArea || itensDaArea.length === 0) return [];
     var destino = canalParaModulo(modulo);
     if (modulo !== "M1" && !destino) {
         console.warn("⚠️ " + itensDaArea.length + " escala(s) nova(s) da AISP " + aisp + " (" + nome + ", módulo " + modulo + ") " +
             "encontradas, mas o canal desse módulo ainda não está configurado — não dá pra mandar em tempo real. " +
             "Vão ficar pro notificar.js tentar no final (via o canal certo, quando configurado).");
-        return false;
+        return itensDaArea;
     }
     var grupo = { nome: nome, aisp: aisp, modulo: modulo, itens: itensDaArea };
     var mensagens = montarMensagensDoGrupo(grupo);
-    var tudoOk = true;
-    for (const msg of mensagens) {
+    var falhas = [];
+    for (var i = 0; i < mensagens.length; i++) {
         if (primeiraMensagemEnviada) await dormir(PAUSA_ENTRE_ENVIOS_MS);
         primeiraMensagemEnviada = true;
-        var ok = await enviarTelegram(msg, destino);
-        if (!ok) tudoOk = false;
+        var ok = await enviarTelegram(mensagens[i], destino);
+        if (!ok) falhas.push(...mensagens.itensPorMensagem[i]);
     }
-    if (tudoOk) {
+    if (falhas.length === 0) {
         console.log("   📨 " + itensDaArea.length + " escala(s) nova(s) da AISP " + aisp + " (" + nome + ") já avisada(s) em tempo real.");
     }
-    return tudoOk;
+    return falhas;
 }
 
 const PMESP_USUARIO = process.env.PMESP_USUARIO;
@@ -372,6 +336,34 @@ function salvarVistos(set) {
     if (lista.length > 2000) lista = lista.slice(lista.length - 2000);
 
     fs.writeFileSync(SEEN_PATH, JSON.stringify(lista, null, 0));
+}
+
+
+// CORREÇÃO 28/11/2026 (aviso duplicado): antes o seen só ia pro GitHub no ÚLTIMO
+// passo do workflow, até ~22 min depois dos avisos saírem. Um run que entrasse
+// nesse intervalo (ou um cancelamento) reavisava tudo. Agora, logo depois de
+// avisar uma área, o seen é gravado e enviado ao GitHub na hora. Se falhar
+// (rede/VPN), só registra no log: o passo final do workflow tenta de novo.
+function publicarSeenNoGithub(vistos) {
+    salvarVistos(vistos);
+    if (process.env.GITHUB_ACTIONS !== "true") return;
+    var ramo = process.env.GITHUB_REF_NAME || "main";
+    var arq = path.basename(SEEN_PATH);
+    var git = function (args) {
+        return require("child_process").execFileSync("git", args, { cwd: __dirname, timeout: 30000, stdio: "pipe" });
+    };
+    try {
+        git(["add", arq]);
+        try { git(["diff", "--cached", "--quiet"]); return; } catch (e) { /* tem mudança: segue */ }
+        git(["-c", "user.name=monitor-escalas-bot", "-c", "user.email=actions@users.noreply.github.com",
+             "commit", "-m", "Atualiza " + arq + " em tempo real [skip ci]"]);
+        git(["pull", "--rebase", "origin", ramo]);
+        git(["push", "origin", "HEAD:" + ramo]);
+        console.log("   💾 " + arq + " gravado no GitHub (tempo real).");
+    } catch (e) {
+        try { git(["rebase", "--abort"]); } catch (e2) { /* nada a abortar */ }
+        console.warn("⚠️ Não consegui gravar " + arq + " no GitHub agora (" + String(e.message).split("\n")[0] + ") — o passo final do workflow tenta de novo.");
+    }
 }
 
 function salvarResultado(obj) {
@@ -1399,10 +1391,11 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
             // continua em "novos", então o notificar.js do final do run ainda
             // vai tentar mandar como rede de segurança.
             if (novosDestaArea.length > 0) {
-                var enviouTudoOk = await enviarEscalasDaAreaAgora(aisp, _nomeDaAisp(aisp), _moduloDaAisp(aisp), novosDestaArea);
-                if (!enviouTudoOk) {
-                    novosPendentesDeEnvio.push(...novosDestaArea);
+                var falhasDaArea = await enviarEscalasDaAreaAgora(aisp, _nomeDaAisp(aisp), _moduloDaAisp(aisp), novosDestaArea);
+                if (falhasDaArea.length > 0) {
+                    novosPendentesDeEnvio.push(...falhasDaArea);
                 }
+                publicarSeenNoGithub(vistos);
             }
         }
     } catch (err) {
