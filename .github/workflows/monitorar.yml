@@ -149,11 +149,6 @@ jobs:
         id: checagem
         run: stdbuf -oL -eL node monitor.js
 
-      - name: Registrar falha de VPN (pra poder notificar)
-        if: steps.vpn.outcome == 'failure'
-        run: |
-          echo '{"erro":"A VPN não conseguiu conectar (ou o DNS interno não respondeu a tempo). Provavelmente instabilidade temporária do servidor VPN da PMESP.","novos":[],"resultadoPorArea":[]}' > resultado.json
-
       - name: Desconectar da VPN
         if: always()
         run: |
@@ -173,7 +168,7 @@ jobs:
         run: |
           git config user.name "monitor-escalas-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add seen.json ultimo_resumo.json || true
+          git add seen.json || true
           if git diff --cached --quiet; then
             echo "Nada novo pra gravar."
             exit 0

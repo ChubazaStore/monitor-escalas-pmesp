@@ -41,7 +41,6 @@
 // ─────────────────────────────────────────────────────────────────────────
 
 const { chromium } = require("playwright");
-const fs = require("fs");
 const path = require("path");
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -67,11 +66,6 @@ function criarFilaDejem() {
 
 const PMESP_USUARIO = process.env.PMESP_USUARIO;
 const PMESP_SENHA = process.env.PMESP_SENHA;
-// ⚠️ Este script roda com a VPN da PMESP ligada, e a VPN vira o único caminho pra
-// internet — por isso NÃO manda Telegram daqui (o Telegram fica inacessível atrás
-// do túnel e o fetch trava em ETIMEDOUT). Em vez disso, só grava tudo num arquivo
-// (resultado.json) que o script separado "notificar.js" lê e envia DEPOIS que a
-// VPN já foi desconectada (veja o workflow monitorar.yml).
 // ⚠️ VERSÃO DEJEM (15/08/2026): clone do monitor.js original da Atividade
 // Delegada, adaptado pro módulo DEJEM (estações de metrô/trem) do MESMO
 // sistema da PMESP. A estrutura da tela é praticamente idêntica (mesmos
@@ -79,9 +73,7 @@ const PMESP_SENHA = process.env.PMESP_SENHA;
 // tela), então toda a lógica de login, paginação, disjuntor e detecção de
 // captura incompleta foi reaproveitada sem mudança. Só o que é
 // genuinamente diferente do DEJEM foi alterado: a URL, a lista de locais,
-// e os arquivos de estado (pra não brigar com os da Delegada, que já usam
-// seen.json/resultado.json).
-const RESULTADO_PATH = path.join(__dirname, "resultado_dejem.json");
+// e o arquivo de estado (seen_dejem.json, separado do seen.json da Delegada).
 
 // As 14 estações do DEJEM (MODOS_ROBO.DEJEM.areas do robô Tampermonkey do
 // usuário, confirmadas direto no dropdown real da tela em 15/08/2026).
@@ -169,9 +161,6 @@ function _converterChaveAntiga(chave) {
     return chave;
 }
 
-function salvarResultado(obj) {
-    fs.writeFileSync(RESULTADO_PATH, JSON.stringify(obj, null, 0));
-}
 
 // ── Injeta um valor num campo GeneXus via API interna (mesmo truque do robô) ──
 // Precisa de um objeto "Frame" de verdade (não FrameLocator) porque usa .evaluate().
@@ -484,7 +473,7 @@ async function clicarProcurarGX(frame) {
 // num estado transitório (ex: "[]" ainda carregando) que já diferia de null —
 // fazendo o código aceitar uma leitura vazia/incompleta como se already fosse o
 // resultado final, mesmo a busca ainda não tendo terminado de verdade.
-async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
+async function pesquisarEscalas(page1, aisp, onErro) {
     console.log("🔎 Pesquisando " + _nomeDaAisp(aisp) + " (AISP " + aisp + ")...");
 
     var dataIni = formatarDataBR(hoje());
@@ -577,7 +566,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
     // vezes seguidas (2 ciclos de 300ms) antes de aceitar como estável — um
     // estado passageiro de "limpando" não se repete, só o resultado real fica.
     var linhasAtuais = null;
-    var fingerprintAtual = null;
     var candidatoFingerprint = null;
     var candidatoLinhas = null;
     for (var t = 0; t < 40; t++) {
@@ -603,7 +591,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
         if (fpTeste === candidatoFingerprint) {
             // mesma leitura confirmada 2x seguidas — considera estável de verdade
             linhasAtuais = linhasTeste;
-            fingerprintAtual = fpTeste;
             break;
         }
         candidatoFingerprint = fpTeste;
@@ -614,12 +601,10 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
         // candidata que já tinha (melhor que nada), ou lê de novo como último recurso
         if (candidatoLinhas !== null) {
             linhasAtuais = candidatoLinhas;
-            fingerprintAtual = candidatoFingerprint;
         } else {
             linhasAtuais = await comLimiteDeTempo(
                 embFrameHandle.evaluate(_lerLinhasGrade), 10000, "leitura da grade (último recurso)"
             ).catch(() => []);
-            fingerprintAtual = JSON.stringify(linhasAtuais);
         }
     }
 
@@ -813,8 +798,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
     // economiza ~15-20s por área (~5 min no run completo de 18 áreas).
     var paginaSessao = null;
     // ⚠️ OTIMIZAÇÃO 28/08/2026: ver comentário completo em monitor.js.
-    var precisaTelaCompleta = true;
-    var resultadoPorArea = []; // { aisp, nome, total } — TODAS as áreas verificadas, mesmo com 0
 
     // ⚠️ CORREÇÃO 06/08/2026 ("disjuntor", bug real visto em log): quando o site
     // da PMESP cai no meio do run, TODAS as áreas seguintes falham — e cada uma
@@ -835,17 +818,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
         var MAX_TENTATIVAS_AISP = 3; // se a paginação ficar devendo escalas (comparado ao Total de
         // Registros da própria grade), refaz a busca dessa AISP do zero em vez de aceitar parcial
 
-        // ⚠️ DISJUNTOR (06/08/2026, a partir de incidente real): se o sistema da
-        // PMESP cai no meio do run, TODAS as áreas seguintes falham — e cada uma
-        // gastava até ~2min em timeouts de 20s antes de desistir. Num incidente
-        // real (06/08 12:02, o servidor começou a recusar conexão com
-        // ERR_CONNECTION_REFUSED — banco deles esgotado, horário de pico), isso
-        // queimou ~16 minutos moendo um site morto até o usuário cancelar na mão.
-        // Agora, se várias áreas falharem SEGUIDAS, o run para sozinho: não
-        // adianta insistir num sistema fora do ar, e ainda evita martelar um
-        // servidor que já está sofrendo. A próxima checagem (30 min) tenta de novo.
-        var falhasSeguidas = 0;
-        var LIMITE_FALHAS_SEGUIDAS = 3;
 
         // ⚠️ CORREÇÃO 28/08/2026 (mesma correção da Delegada, a pedido do
         // usuário — ver monitor.js pra detalhes completos): login quebrado
@@ -864,13 +836,10 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                 break;
             }
 
-            if (falhasSeguidas >= LIMITE_FALHAS_SEGUIDAS) {
+            if (falhasSeguidas >= MAX_FALHAS_SEGUIDAS) {
                 console.log("🛑 " + falhasSeguidas + " áreas falharam SEGUIDAS — o sistema da PMESP parece estar fora do ar " +
                     "ou instável demais nesse momento. Parando o run aqui em vez de insistir (e de martelar um servidor " +
                     "que já está sofrendo). As áreas restantes serão checadas na próxima execução (30 min).");
-                for (var k = i; k < AISPS_MONITORADAS.length; k++) {
-                    resultadoPorArea.push({ aisp: AISPS_MONITORADAS[k], nome: _nomeDaAisp(AISPS_MONITORADAS[k]), total: 0, indisponivel: true });
-                }
                 break;
             }
 
@@ -878,9 +847,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                 console.log("⏰ Orçamento de tempo (" + ORCAMENTO_MAX_MINUTOS + " min) esgotado depois de checar " +
                     i + "/" + AISPS_MONITORADAS.length + " área(s) — parando aqui pra não correr o risco do job " +
                     "inteiro ser cancelado. As áreas restantes serão checadas na próxima execução (30 min).");
-                for (var j = i; j < AISPS_MONITORADAS.length; j++) {
-                    resultadoPorArea.push({ aisp: AISPS_MONITORADAS[j], nome: _nomeDaAisp(AISPS_MONITORADAS[j]), total: 0, semTempo: true });
-                }
                 break;
             }
 
@@ -925,14 +891,12 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                         try {
                             paginaSessao = await fazerLoginEAbrirDelegada(context, tirarScreenshotErro);
                             falhasDeLoginSeguidas = 0; // login deu certo — reseta o contador específico
-                            precisaTelaCompleta = true; // login novo/relogin: a próxima busca precisa da tela cheia
                         } catch (erroLogin) {
                             falhasDeLoginSeguidas++;
                             throw erroLogin; // deixa cair no catch de fora, que já sabe tratar (log + continue)
                         }
                     }
-                    resultadoBusca = await pesquisarEscalas(paginaSessao, aisp, tirarScreenshotErro, precisaTelaCompleta);
-                    precisaTelaCompleta = false; // a partir daqui, a página já está aberta — próximas áreas usam o caminho rápido
+                    resultadoBusca = await pesquisarEscalas(paginaSessao, aisp, tirarScreenshotErro);
                     if (!melhorResultado || resultadoBusca.linhas.length > melhorResultado.linhas.length) {
                         melhorResultado = resultadoBusca;
                     }
@@ -1000,7 +964,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
             if (!resultadoBusca) {
                 console.log("⚠️ Pulando AISP " + aisp + " (" + _nomeDaAisp(aisp) + ") nessa checagem — falhou repetidamente" +
                     (ultimoErroAisp ? (": " + ultimoErroAisp.message) : "") + ". Seguindo pras próximas AISPs.");
-                resultadoPorArea.push({ aisp: aisp, nome: _nomeDaAisp(aisp), total: 0, erro: true });
 
                 // "Disjuntor": se várias áreas seguidas falharem, o problema não é
                 // de uma área específica — é o site que caiu ou a VPN que oscilou.
@@ -1012,9 +975,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                     console.log("🛑 " + falhasSeguidas + " áreas seguidas falharam — provavelmente o site da PMESP está " +
                         "fora do ar ou a VPN oscilou. Parando esta checagem pra não queimar o resto do tempo à toa. " +
                         "As áreas restantes serão checadas na próxima execução (30 min).");
-                    for (var k = i + 1; k < AISPS_MONITORADAS.length; k++) {
-                        resultadoPorArea.push({ aisp: AISPS_MONITORADAS[k], nome: _nomeDaAisp(AISPS_MONITORADAS[k]), total: 0, semTempo: true });
-                    }
                     break;
                 }
                 continue;
@@ -1069,10 +1029,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                 console.log("⚠️ AISP " + aisp + " (" + _nomeDaAisp(aisp) + ") veio com 0 escalas mas SEM o " +
                     "'Total de Registros' da grade — provável tela que não carregou, não área vazia. " +
                     "Descartando essa leitura e deixando pra próxima checagem.");
-                resultadoPorArea.push({
-                    aisp: aisp, nome: _nomeDaAisp(aisp), total: 0,
-                    incompleta: true, capturado: 0, esperado: "?"
-                });
                 // Leitura ruim conta como sinal de problema pro disjuntor.
                 falhasSeguidas++;
                 continue;
@@ -1081,10 +1037,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                 console.log("⚠️ AISP " + aisp + " (" + _nomeDaAisp(aisp) + ") veio INCOMPLETA (" +
                     linhas.length + "/" + resultadoBusca.totalEsperado + ") — descartando essa leitura parcial " +
                     "e deixando pra próxima checagem, pra não avisar as escalas picado.");
-                resultadoPorArea.push({
-                    aisp: aisp, nome: _nomeDaAisp(aisp), total: linhas.length,
-                    incompleta: true, capturado: linhas.length, esperado: resultadoBusca.totalEsperado
-                });
                 // Leitura ruim conta como sinal de problema pro disjuntor.
                 falhasSeguidas++;
                 continue;
@@ -1098,13 +1050,8 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
                     resultadoBusca.totalEsperado + " linha(s) — aceita como parcial (lançamento em andamento " +
                     "há mais de 5min), enviando o que foi capturado. Pode faltar 1-2 escalas dessa AISP pro " +
                     "próximo ciclo, se a PMESP ainda não tiver terminado de lançar tudo.");
-                resultadoPorArea.push({
-                    aisp: aisp, nome: _nomeDaAisp(aisp), total: linhas.length,
-                    parcialAceita: true, capturado: linhas.length, esperado: resultadoBusca.totalEsperado
-                });
             } else {
                 console.log("AISP " + aisp + " (" + _nomeDaAisp(aisp) + "): " + linhas.length + " linha(s) na grade.");
-                resultadoPorArea.push({ aisp: aisp, nome: _nomeDaAisp(aisp), total: linhas.length });
             }
             var novosDestaArea = [];
             for (const l of linhas) {
@@ -1124,7 +1071,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
         }
     } catch (err) {
         console.error("❌ Erro durante a checagem:", err);
-        salvarResultado({ erro: String(err).slice(0, 300), novos: [], resultadoPorArea: resultadoPorArea });
         fila.salvar();
         await browser.close();
         process.exit(1);
@@ -1149,8 +1095,6 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
         console.log("Nada de novo nesta checagem.");
     }
 
-    var agora = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
-    salvarResultado({ agora: agora, novos: [], resultadoPorArea: resultadoPorArea });
 
     fila.salvar();
 })();

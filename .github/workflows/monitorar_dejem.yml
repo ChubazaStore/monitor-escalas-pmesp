@@ -148,11 +148,6 @@ jobs:
         id: checagem
         run: stdbuf -oL -eL node monitor_dejem.js
 
-      - name: Registrar falha de VPN (pra poder notificar)
-        if: steps.vpn.outcome == 'failure'
-        run: |
-          echo '{"erro":"A VPN não conseguiu conectar (ou o DNS interno não respondeu a tempo). Provavelmente instabilidade temporária do servidor VPN da PMESP.","novos":[],"resultadoPorArea":[]}' > resultado_dejem.json
-
       - name: Desconectar da VPN
         if: always()
         run: |
