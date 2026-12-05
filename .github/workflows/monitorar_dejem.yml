@@ -195,6 +195,26 @@ jobs:
           MODULO_LABEL_DEJEM: ${{ vars.MODULO_LABEL_DEJEM }}
         run: stdbuf -oL -eL node notificar_dejem.js
 
+      # 05/12/2026: o notificar pode confirmar envios pendentes; grava o estado
+      # final (quais escalas estão confirmadas no canal) pro próximo run.
+      - name: Salvar estado final da entrega
+        if: always() && steps.salvar.outcome != 'failure'
+        run: |
+          git config user.name "monitor-dejem-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add seen_dejem.json || true
+          if git diff --cached --quiet; then
+            echo "Estado já gravado."
+            exit 0
+          fi
+          git commit -m "Atualiza seen_dejem.json (estado final da entrega) [skip ci]"
+          for i in 1 2 3 4 5; do
+            git pull --rebase origin "${{ github.ref_name }}" && git push origin "HEAD:${{ github.ref_name }}" && exit 0
+            git rebase --abort 2>/dev/null || true
+            sleep $((i * 5))
+          done
+          echo "⚠️ Não consegui gravar o estado final — o próximo run tenta de novo."
+
       - name: Marcar job como falho (se algo deu errado)
         if: steps.vpn.outcome == 'failure' || steps.checagem.outcome == 'failure' || steps.salvar.outcome == 'failure'
         run: exit 1

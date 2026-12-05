@@ -43,8 +43,6 @@
 const { chromium } = require("playwright");
 const fs = require("fs");
 const path = require("path");
-const { execFile } = require("child_process");
-const { abreviarAno, formatarLinhaEscala, montarMensagensDoGrupo } = require("./mensagens"); // código único das mensagens (mensagens.js)
 
 // ─────────────────────────────────────────────────────────────────────────
 // ⚠️ ADICIONADO 01/09/2026, CORRIGIDO 02/09/2026 (mesma correção da Delegada,
@@ -54,96 +52,17 @@ const { abreviarAno, formatarLinhaEscala, montarMensagensDoGrupo } = require("./
 // O curl sempre funcionou no mesmo ambiente — não descobrimos o motivo
 // exato da diferença, mas a função agora usa ele.
 // ─────────────────────────────────────────────────────────────────────────
-const TELEGRAM_BOT_TOKEN_TEMPO_REAL = process.env.TELEGRAM_BOT_TOKEN_DEJEM;
-const TELEGRAM_CHAT_ID_TEMPO_REAL = process.env.TELEGRAM_CHAT_ID_DEJEM;
-const PAUSA_ENTRE_ENVIOS_MS = 3300;
-function dormir(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-
-function curlPost(url, jsonBody, timeoutMs) {
-    return new Promise(function (resolve) {
-        execFile("curl", [
-            "-s", "-m", String(Math.ceil(timeoutMs / 1000)),
-            "-w", "\n%{http_code}",
-            "-X", "POST", url,
-            "-H", "Content-Type: application/json",
-            "-d", jsonBody
-        ], { timeout: timeoutMs + 2000 }, function (erro, stdout) {
-            if (erro) { resolve({ erro: erro.message, codigoSaida: erro.code, morto: !!erro.killed }); return; }
-            var partes = stdout.split("\n");
-            var codigoHttp = parseInt(partes.pop(), 10);
-            var corpo = partes.join("\n");
-            resolve({ codigoHttp: codigoHttp, corpo: corpo });
-        });
+// ⚠️ 05/12/2026: o envio ao Telegram agora é feito pelo entrega.js (código
+// único, com confirmação e conferência no canal — ver o cabeçalho de lá).
+const { criarFila } = require("./entrega");
+function criarFilaDejem() {
+    return criarFila({
+        arquivo: SEEN_PATH,
+        token: process.env.TELEGRAM_BOT_TOKEN_DEJEM,
+        destinoDe: function () { return process.env.TELEGRAM_CHAT_ID_DEJEM; },
+        canalDe: function () { return "DEJEM"; },
+        converterChave: _converterChaveAntiga
     });
-}
-
-async function enviarTelegram(texto) {
-    if (!TELEGRAM_BOT_TOKEN_TEMPO_REAL || !TELEGRAM_CHAT_ID_TEMPO_REAL) {
-        console.warn("⚠️ TELEGRAM_BOT_TOKEN_DEJEM / TELEGRAM_CHAT_ID_DEJEM não configurados — pulando envio em tempo real.");
-        return false;
-    }
-    var url = "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN_TEMPO_REAL + "/sendMessage";
-    var corpoJson = JSON.stringify({ chat_id: TELEGRAM_CHAT_ID_TEMPO_REAL, text: texto, parse_mode: "HTML" });
-    var MAX_TENTATIVAS = 5;
-    for (var tentativa = 1; tentativa <= MAX_TENTATIVAS; tentativa++) {
-        var resultado = await curlPost(url, corpoJson, 10000);
-        if (resultado.erro) {
-            // CORREÇÃO 28/11/2026 (aviso duplicado): se o curl estourou o tempo (28),
-            // foi morto ou caiu no meio da resposta, a mensagem PODE já ter sido
-            // entregue — repetir mandava a mesma escala duas vezes. Só repete quando
-            // o curl não conseguiu nem conectar (5/6/7/35 = DNS, proxy, conexão, SSL).
-            var naoChegou = [5, 6, 7, 35].indexOf(resultado.codigoSaida) !== -1;
-            if (!naoChegou) {
-                console.warn("⚠️ Envio incerto (curl código " + resultado.codigoSaida + "): a mensagem pode ter sido entregue — NÃO vou repetir pra não duplicar. Confira o canal.");
-                return true;
-            }
-            console.warn("⚠️ Erro de rede (curl) tentando enviar Telegram em tempo real (tentativa " + tentativa + "/" + MAX_TENTATIVAS + "): " + resultado.erro);
-            await dormir(2000);
-            continue;
-        }
-        var data = {};
-        try { data = JSON.parse(resultado.corpo); } catch (e) { /* corpo vazio ou inválido — trata abaixo */ }
-        if (data.ok) return true;
-        if (resultado.codigoHttp === 429 && data.parameters && data.parameters.retry_after) {
-            var esperaMs = (data.parameters.retry_after + 1) * 1000;
-            console.warn("⏳ Telegram pediu pra esperar " + data.parameters.retry_after + "s (tentativa " + tentativa + "/" + MAX_TENTATIVAS + ")...");
-            await dormir(esperaMs);
-            continue;
-        }
-        // HTTP 5xx do Telegram também é incerto (pode ter entregado) — não repete.
-        if (resultado.codigoHttp >= 500) {
-            console.warn("⚠️ Telegram respondeu HTTP " + resultado.codigoHttp + " — envio incerto, NÃO vou repetir pra não duplicar.");
-            return true;
-        }
-        console.error("❌ Falha ao enviar Telegram em tempo real (via curl):", JSON.stringify(data || resultado));
-        return false;
-    }
-    console.error("❌ Desisti de enviar essa mensagem em tempo real depois de " + MAX_TENTATIVAS + " tentativas.");
-    return false;
-}
-
-
-
-
-var primeiraMensagemEnviada = false;
-async function enviarEscalasDaAreaAgora(aisp, nome, itensDaArea) {
-    // CORREÇÃO 28/11/2026: devolve SÓ as escalas das mensagens que falharam de
-    // verdade (antes devolvia true/false pra área inteira, e uma falha na 2ª
-    // mensagem fazia o notificar.js reenviar a área toda, duplicando a 1ª).
-    if (!itensDaArea || itensDaArea.length === 0) return [];
-    var grupo = { nome: nome, aisp: aisp, itens: itensDaArea };
-    var mensagens = montarMensagensDoGrupo(grupo);
-    var falhas = [];
-    for (var i = 0; i < mensagens.length; i++) {
-        if (primeiraMensagemEnviada) await dormir(PAUSA_ENTRE_ENVIOS_MS);
-        primeiraMensagemEnviada = true;
-        var ok = await enviarTelegram(mensagens[i]);
-        if (!ok) falhas.push(...mensagens.itensPorMensagem[i]);
-    }
-    if (falhas.length === 0) {
-        console.log("   📨 " + itensDaArea.length + " escala(s) nova(s) da AISP " + aisp + " (" + nome + ") já avisada(s) em tempo real.");
-    }
-    return falhas;
 }
 
 const PMESP_USUARIO = process.env.PMESP_USUARIO;
@@ -248,75 +167,6 @@ function _converterChaveAntiga(chave) {
     var p = String(chave).split("_");
     if (p.length === 4) return p[0] + "_" + p[1] + "_" + p[3];
     return chave;
-}
-
-function carregarVistos() {
-    try {
-        var lista = JSON.parse(fs.readFileSync(SEEN_PATH, "utf8"));
-        return new Set(lista.map(_converterChaveAntiga));
-    } catch (e) { return new Set(); }
-}
-function salvarVistos(set) {
-    var lista = Array.from(set);
-
-    // CORREÇÃO 01/08/2026 (a pedido do usuário, preocupado com o arquivo
-    // crescer pra sempre): antes, a única proteção era manter só os "últimos
-    // 2000 registros inseridos" — um corte arbitrário que podia descartar
-    // escalas FUTURAS ainda válidas (só porque foram inseridas mais cedo que
-    // outras) e gerar um aviso de "nova" duplicado quando elas reaparecessem.
-    // Agora, antes de qualquer coisa, remove as entradas cuja DATA já passou —
-    // essas nunca mais vão aparecer numa busca de novo (a pesquisa é sempre
-    // "de hoje pra frente"), então guardá-las não serve pra nada, só ocupa
-    // espaço à toa. Isso mantém o arquivo naturalmente do tamanho da janela de
-    // busca (hoje JANELA_DIAS=45 dias, ~500-600 registros no total das 18
-    // áreas), bem longe do limite de 2000.
-    var hojeSemHora = new Date();
-    hojeSemHora.setHours(0, 0, 0, 0);
-    lista = lista.filter(function (chave) {
-        var partes = chave.split("_");
-        var dataStr = partes[1]; // formato dd/mm/aaaa (veja onde "chave" é montada)
-        if (!dataStr) return true; // formato inesperado — mantém por segurança
-        var pedacos = dataStr.split("/");
-        if (pedacos.length !== 3) return true;
-        var dataEscala = new Date(Number(pedacos[2]), Number(pedacos[1]) - 1, Number(pedacos[0]));
-        if (isNaN(dataEscala.getTime())) return true;
-        return dataEscala >= hojeSemHora;
-    });
-
-    // Segurança extra (não deveria disparar na prática, já que a limpeza por
-    // data acima mantém o arquivo pequeno sozinha): se mesmo assim passar de
-    // 2000, corta os inseridos há mais tempo.
-    if (lista.length > 2000) lista = lista.slice(lista.length - 2000);
-
-    fs.writeFileSync(SEEN_PATH, JSON.stringify(lista, null, 0));
-}
-
-
-// CORREÇÃO 28/11/2026 (aviso duplicado): antes o seen só ia pro GitHub no ÚLTIMO
-// passo do workflow, até ~22 min depois dos avisos saírem. Um run que entrasse
-// nesse intervalo (ou um cancelamento) reavisava tudo. Agora, logo depois de
-// avisar uma área, o seen é gravado e enviado ao GitHub na hora. Se falhar
-// (rede/VPN), só registra no log: o passo final do workflow tenta de novo.
-function publicarSeenNoGithub(vistos) {
-    salvarVistos(vistos);
-    if (process.env.GITHUB_ACTIONS !== "true") return;
-    var ramo = process.env.GITHUB_REF_NAME || "main";
-    var arq = path.basename(SEEN_PATH);
-    var git = function (args) {
-        return require("child_process").execFileSync("git", args, { cwd: __dirname, timeout: 30000, stdio: "pipe" });
-    };
-    try {
-        git(["add", arq]);
-        try { git(["diff", "--cached", "--quiet"]); return; } catch (e) { /* tem mudança: segue */ }
-        git(["-c", "user.name=monitor-escalas-bot", "-c", "user.email=actions@users.noreply.github.com",
-             "commit", "-m", "Atualiza " + arq + " em tempo real [skip ci]"]);
-        git(["pull", "--rebase", "origin", ramo]);
-        git(["push", "origin", "HEAD:" + ramo]);
-        console.log("   💾 " + arq + " gravado no GitHub (tempo real).");
-    } catch (e) {
-        try { git(["rebase", "--abort"]); } catch (e2) { /* nada a abortar */ }
-        console.warn("⚠️ Não consegui gravar " + arq + " no GitHub agora (" + String(e.message).split("\n")[0] + ") — o passo final do workflow tenta de novo.");
-    }
 }
 
 function salvarResultado(obj) {
@@ -923,9 +773,13 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
         console.error("❌ Defina PMESP_USUARIO e PMESP_SENHA nos Secrets do repositório.");
         process.exit(1);
     }
-    var vistos = carregarVistos();
+    // Fila de entrega (seen.json): toda escala entra como PENDENTE e só vira
+    // ENVIADA com a confirmação do Telegram. Primeiro entrega o que sobrou
+    // de checagens anteriores.
+    var fila = criarFilaDejem().carregar();
+    await fila.entregarPendentes();
+    fila.publicarNoGithub();
     var novos = [];
-    var novosPendentesDeEnvio = [];
     var browser = await chromium.launch({ headless: true });
     // Cada screenshot leva um rótulo único no nome do arquivo (ex: erro_login.png,
     // erro_aisp_85759_t1.png) — antes só existia um "erro.png" fixo, que a 2ª
@@ -1255,25 +1109,23 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
             var novosDestaArea = [];
             for (const l of linhas) {
                 var chave = _identidadeDaEscala(aisp, l.data, l.escalaId);
-                if (!vistos.has(chave)) {
-                    vistos.add(chave);
-                    var item = { aisp: aisp, nome: _nomeDaAisp(aisp), ...l };
+                var item = { aisp: aisp, nome: _nomeDaAisp(aisp), ...l };
+                if (fila.registrar(chave, item)) {
                     novos.push(item);
                     novosDestaArea.push(item);
                 }
             }
-            if (novosDestaArea.length > 0) {
-                var falhasDaArea = await enviarEscalasDaAreaAgora(aisp, _nomeDaAisp(aisp), novosDestaArea);
-                if (falhasDaArea.length > 0) {
-                    novosPendentesDeEnvio.push(...falhasDaArea);
-                }
-                publicarSeenNoGithub(vistos);
+            // Entrega AGORA as novas desta área (e qualquer pendente que tenha
+            // sobrado). Só conta como enviada o que o Telegram confirmar.
+            if (novosDestaArea.length > 0 || fila.totalPendentes() > 0) {
+                await fila.entregarPendentes();
+                fila.publicarNoGithub();
             }
         }
     } catch (err) {
         console.error("❌ Erro durante a checagem:", err);
-        salvarResultado({ erro: String(err).slice(0, 300), novos: novosPendentesDeEnvio, resultadoPorArea: resultadoPorArea });
-        salvarVistos(vistos);
+        salvarResultado({ erro: String(err).slice(0, 300), novos: [], resultadoPorArea: resultadoPorArea });
+        fila.salvar();
         await browser.close();
         process.exit(1);
     }
@@ -1298,7 +1150,7 @@ async function pesquisarEscalas(page1, aisp, onErro, precisaTelaCompleta) {
     }
 
     var agora = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
-    salvarResultado({ agora: agora, novos: novosPendentesDeEnvio, resultadoPorArea: resultadoPorArea });
+    salvarResultado({ agora: agora, novos: [], resultadoPorArea: resultadoPorArea });
 
-    salvarVistos(vistos);
+    fila.salvar();
 })();
